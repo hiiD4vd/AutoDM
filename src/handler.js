@@ -100,3 +100,94 @@ const SYSTEM_TEXT = {
   },
 };
 
+// The DM that carries the links, as {primary (buttons), fallback (text + URLs)}.
+// Step "ask": the follow request goes on top and a "Follow" profile button is added (no gate).
+function linkMessage(a, config, who) {
+  const links = trackedLinks(a, config, who);
+  const ask = a.step.type === 'ask';
+  const intro = ask && a.step.text ? `${a.step.text}\n\n` : '';
+  const text = intro + a.dmText;
+  const buttons = links.map((l) => ({ type: 'web_url', title: l.title, url: l.url }));
+  if (ask && a.step.profileUrl && buttons.length < MAX_LINKS) {
+    buttons.push({ type: 'web_url', title: a.step.buttonLabel || SYSTEM_TEXT.followButton[a.lang ?? 'id'], url: a.step.profileUrl });
+  }
+  const fallback = intro + dmBody(a, null, config, who);
+  // Button template text is limited to 640 characters: longer messages go as text.
+  if (!buttons.length || text.length > 640) return { primary: fallback, fallback: null };
+  return { primary: msg.buttons(text, buttons), fallback };
+}
+
+// The follow-gate message: "visit profile" button + "I'm following" button.
+function followMessage(a, retry = false) {
+  const buttons = [];
+  if (a.step.profileUrl) buttons.push({ type: 'web_url', title: SYSTEM_TEXT.visitProfile[a.lang ?? 'id'], url: a.step.profileUrl });
+  buttons.push({ type: 'postback', title: a.step.buttonLabel || 'Sudah follow', payload: POSTBACK_PREFIX + a.id });
+  const text = retry ? a.step.retryText || SYSTEM_TEXT.notFollowing[a.lang ?? 'id'] : a.step.text;
+  return msg.buttons(text, buttons);
+}
+
+// Sends `primary`; if Meta refuses it (not a rate limit), sends `fallback` instead.
+// Returns a note when the fallback was used.
+async function sendWithFallback(send, primary, fallback) {
+  try {
+    await send(primary);
+    return null;
+  } catch (err) {
+    if (isRateLimitError(err) || !fallback) throw err;
+    await send(fallback);
+    return `Button refused, sent text instead: ${describe(err)}`;
+  }
+}
+
+async function sendPrivate({ store, meta, config, now }, commentId, automation, fromId) {
+  const t = now();
+  const used = await store.countPrivateSince(t - HOUR);
+  if (used >= config.hourlyLimit) {
+    await store.update(commentId, { status: 'queued', detail: 'Hourly private-reply limit reached; will retry', updated_at: t });
+    return 'queued';
+  }
+  const text = dmBody(automation, null, config, fromId);
+  const send = (m) => meta.privateReply(commentId, m);
+  const { type, text: stepText, buttonLabel } = automation.step;
+  try {
+    let detail = null;
+    if (type === 'follow') {
+      detail = await sendWithFallback(send, followMessage(automation), text);
+    } else if (type === 'opening') {
+      detail = await sendWithFallback(send, msg.postbackButton(stepText, buttonLabel, POSTBACK_PREFIX + automation.id), text);
+    } else if (type === 'email') {
+      await send(stepText);
+      if (fromId) await store.setPending(fromId, automation.id, t);
+    } else {
+      // No gate ("none" / "ask"): the DM text with the links as buttons (text + URLs if Meta refuses buttons).
+      const m = linkMessage(automation, config, fromId);
+      detail = await sendWithFallback(send, m.primary, m.fallback);
+    }
+    // In test mode nothing was sent: keep it out of "sent" (stats, hourly limit, once-per-user).
+    if (meta.dryRun) await store.update(commentId, { status: 'dry_run', detail, updated_at: t });
+    else await store.update(commentId, { status: 'sent', sent_at: t, detail, updated_at: t });
+    return 'sent';
+  } catch (err) {
+    if (isRateLimitError(err)) {
+      await store.update(commentId, { status: 'queued', detail: `Rate limited by Meta: ${describe(err)}`, updated_at: t });
+      return 'queued';
+    }
+    await store.update(commentId, { status: 'failed', detail: describe(err), updated_at: t });
+    return 'failed';
+  }
+}
+
+const okStatus = (meta) => (meta.dryRun ? 'dry_run' : 'sent');
+
+async function sendLink({ store, meta, config, now }, igsid, a) {
+  try {
+    const m = linkMessage(a, config, igsid);
+    await sendWithFallback((x) => meta.sendMessage(igsid, x), m.primary, m.fallback);
+    await store.logEvent({ automationId: a.id, igsid, kind: 'link', status: okStatus(meta), now: now() });
+    return 'link';
+  } catch (err) {
+    await store.logEvent({ automationId: a.id, igsid, kind: 'link', status: 'failed', detail: describe(err), now: now() });
+    return 'failed';
+  }
+}
+
