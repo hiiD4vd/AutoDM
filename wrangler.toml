@@ -1,0 +1,26 @@
+name = "ig-dm-bot"
+main = "src/worker.js"
+compatibility_date = "2026-11-01"
+
+[triggers]
+crons = ["* * * * *"]   # every minute: read button taps from the inbox; every 5th minute: retry queued replies
+
+[[d1_databases]]
+binding = "DB"
+database_name = "ig-dm-bot"
+database_id = "d474ffb0-9269-493b-a9da-fc9618539199"
+
+[vars]
+DMS_DRY_RUN = "1"           # only the starting value: once the /admin live switch is used, the dashboard decides
+PUBLIC_URL = "https://ig-dm-bot.promptedsite.workers.dev"   # used for tracked /go/ links
+GOOGLE_CLIENT_ID = "572432171338-jsug19a46f10upefhctfr7r2uk1t1fh2.apps.googleusercontent.com"   # /admin Google login (public value). Allowed emails: secret ADMIN_EMAILS
+IG_USER_ID = "17841409897405518"   # @promptedsite
+HOURLY_LIMIT = "750"
+IG_API_HOST = "graph.facebook.com"   # Unified login token (checked with npm run check-token)
+# Automations are created in /admin. This seed is only used when the table is empty; kept empty on purpose.
+AUTOMATIONS = '[]'
+
+# Secrets (never put these in this file):
+#   npx wrangler secret put IG_ACCESS_TOKEN
+#   npx wrangler secret put IG_APP_SECRET
+#   npx wrangler secret put WEBHOOK_VERIFY_TOKEN
