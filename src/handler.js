@@ -191,3 +191,106 @@ async function sendLink({ store, meta, config, now }, igsid, a) {
   }
 }
 
+// After a button tap (or a DM keyword): follow check when the step asks for it, then the link.
+export async function deliverLink(ctx, igsid, a) {
+  const { store, meta, now } = ctx;
+  if (a.step.type !== 'follow') {
+    await store.touchContact({ igsid, now: now() });
+    return sendLink(ctx, igsid, a);
+  }
+  let follows = null;
+  let username = null;
+  try {
+    const u = await meta.getUser(igsid);
+    username = u.username ?? null;
+    follows = u.is_user_follow_business === true ? 1 : u.is_user_follow_business === false ? 0 : null;
+  } catch (err) {
+    // Can't check: don't punish the person, send the link and note why.
+    await store.logEvent({ automationId: a.id, igsid, kind: 'follow_gate', status: 'failed', detail: `Follow check failed: ${describe(err)}`, now: now() });
+  }
+  await store.touchContact({ igsid, username, follows, now: now() });
+  if (follows !== 0) return sendLink(ctx, igsid, a);
+  try {
+    await meta.sendMessage(igsid, followMessage(a, true));
+    await store.logEvent({ automationId: a.id, igsid, kind: 'follow_gate', status: okStatus(meta), now: now() });
+  } catch (err) {
+    await store.logEvent({ automationId: a.id, igsid, kind: 'follow_gate', status: 'failed', detail: describe(err), now: now() });
+  }
+  return 'follow_gate';
+}
+
+async function askEmail(ctx, igsid, a) {
+  const { store, meta, now } = ctx;
+  try {
+    await meta.sendMessage(igsid, a.step.text);
+    await store.setPending(igsid, a.id, now());
+    await store.logEvent({ automationId: a.id, igsid, kind: 'email_ask', status: okStatus(meta), now: now() });
+    return 'email_ask';
+  } catch (err) {
+    await store.logEvent({ automationId: a.id, igsid, kind: 'email_ask', status: 'failed', detail: describe(err), now: now() });
+    return 'failed';
+  }
+}
+
+// The person replied while we were waiting for their email.
+async function handleEmailReply(ctx, igsid, contact, text) {
+  const { store, meta, config, now } = ctx;
+  const [automationId, retry] = String(contact.pending).split('#');
+  const a = config.automations.find((x) => x.id === automationId);
+  if (!a) {
+    await store.setPending(igsid, null, now());
+    return null;
+  }
+  const email = text.match(EMAIL_RE)?.[0]?.toLowerCase();
+  if (email) {
+    await store.saveEmail(igsid, email, now());
+    await store.logEvent({ automationId: a.id, igsid, kind: 'email', status: 'ok', now: now() });
+    return sendLink(ctx, igsid, a);
+  }
+  if (retry) {
+    // Second non-email reply: stop asking so the bot never loops.
+    await store.setPending(igsid, null, now());
+    return 'email_gave_up';
+  }
+  await meta.sendMessage(igsid, SYSTEM_TEXT.notEmail[a.lang ?? 'id']);
+  await store.setPending(igsid, `${a.id}#retry`, now());
+  return 'email_retry';
+}
+
+const norm = (s) => String(s).trim().toLowerCase().replace(/[.!\s]+$/u, '');
+const FOLLOW_WORDS = ['following', 'followed', 'done', 'sudah', 'sudah follow', 'udah', 'udah follow'];
+
+// Was this DM text a tap on the button of the automation this person last commented on?
+// (Button title, or for the follow gate one of a few "I did it" words.)
+async function tappedButton({ store, config, now }, igsid, text) {
+  const id = await store.lastCommentAutomation(igsid, now() - 7 * DAY);
+  const a = id && config.automations.find((x) => x.id === id && x.enabled);
+  if (!a || !['follow', 'opening'].includes(a.step.type)) return null;
+  const t = norm(text);
+  if (t === norm(a.step.buttonLabel || 'Sudah follow')) return a;
+  return a.step.type === 'follow' && FOLLOW_WORDS.includes(t) ? a : null;
+}
+
+// Reads new incoming DMs from the inbox and handles them like messaging webhooks.
+// `cursor` = {t, ids}: the newest message time already handled and the message ids at that time.
+// Messages older than `maxAge` are never replayed (first run, or after a long gap).
+export async function pollInbox(deps, cursor, maxAge = 2 * 60 * 1000) {
+  const { store, meta, config, now = () => Date.now() } = deps;
+  const ctx = { store, meta, config, now };
+  const floor = now() - maxAge;
+  let cur = cursor && cursor.t >= floor ? cursor : { t: floor, ids: [] };
+  const fresh = (await meta.listInbox())
+    .filter((m) => m.at > cur.t || (m.at === cur.t && !cur.ids.includes(m.mid)))
+    .sort((a, b) => a.at - b.at);
+  const results = [];
+  for (const m of fresh) {
+    try {
+      await handleMessaging({ sender: { id: m.from }, message: { mid: m.mid, text: m.text }, polled: true, at: m.at }, ctx, results);
+    } catch (err) {
+      results.push({ igsid: m.from, outcome: 'failed', reason: describe(err) });
+    }
+    cur = m.at === cur.t ? { t: cur.t, ids: [...cur.ids, m.mid] } : { t: m.at, ids: [m.mid] };
+  }
+  return { cursor: cur, results, changed: fresh.length > 0 || cur !== cursor };
+}
+
