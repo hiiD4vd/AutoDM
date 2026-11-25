@@ -108,3 +108,8 @@ details.adv summary{cursor:pointer;font-weight:700;padding:4px 0}
 @media (max-width:980px){.ed{grid-template-columns:1fr}.stage{position:static;min-height:0}}
 `;
 
+function toggleOpt(name, value, checked, title, hint, inner = '', type = 'radio') {
+  return `<div class="opt ${checked ? 'on' : ''}" data-opt><label class="oh"><span><b>${title}</b>${hint ? `<small>${hint}</small>` : ''}</span>
+<input class="sw" type="${type}" name="${name}" value="${value}" ${checked ? 'checked' : ''}></label>${inner ? `<div class="reveal">${inner}</div>` : ''}</div>`;
+}
+
