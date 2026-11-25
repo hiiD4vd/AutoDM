@@ -285,3 +285,40 @@ drawKw();syncOpts();render();
   return layout(isNew ? 'Automasi baru' : a.name, `<style>${EDITOR_CSS}</style>${body}`, { tab: '/automations', live, liveAt, profile });
 }
 
+// Builds the raw automation from the editor form (validated afterwards by normalizeAutomation).
+export function automationFromForm(f, now = Date.now()) {
+  const val = (k) => (f.get(k) ?? '').toString();
+  const on = (k) => f.get(k) === '1';
+  const stepType = ['opening', 'follow', 'ask', 'email'].includes(val('stepType')) ? val('stepType') : 'none';
+  const postMode = ['specific', 'next', 'any'].includes(val('postMode')) ? val('postMode') : 'any';
+  // The post grid is always in the form; its ticks only count for "specific".
+  const mediaIds = postMode === 'specific' ? f.getAll('mediaIds').map(String).filter(Boolean) : [];
+  const posts = mediaIds.map((id) => {
+    try {
+      return { id, ...JSON.parse(val(`post_${id}`) || '{}') };
+    } catch {
+      return { id };
+    }
+  });
+  const slug = () =>
+    `${(val('name').toLowerCase().normalize('NFKD').replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 24) || 'auto')}-${Math.random().toString(36).slice(2, 6)}`;
+  return {
+    id: val('id') || slug(),
+    name: val('name'),
+    status: val('intent') === 'live' ? 'live' : 'draft',
+    postMode,
+    mediaIds,
+    posts,
+    keywordMode: val('keywordMode') === 'any' ? 'any' : 'specific',
+    keywords: val('keywords').split(',').map((s) => s.trim()).filter(Boolean),
+    publicReply: on('publicReply'),
+    replyLines: val('replyLines').split('\n').map((s) => s.trim()).filter(Boolean),
+    step: { type: stepType, text: val(`stepText_${stepType}`), buttonLabel: val(`stepLabel_${stepType}`), profileUrl: val(`profileUrl_${stepType}`) || null, retryText: stepType === 'follow' ? val('stepRetry_follow') : '' },
+    dmText: val('dmText'),
+    links: f.getAll('linkUrl').map((url, i) => ({ title: String(f.getAll('linkTitle')[i] ?? ''), url: String(url).trim() })).filter((l) => l.url),
+    lang: val('lang') === 'en' ? 'en' : 'id',
+    oncePerUser: on('oncePerUser'),
+    dmTrigger: on('dmTrigger'),
+    activeSince: val('activeSince') ? Number(val('activeSince')) : now,
+  };
+}
