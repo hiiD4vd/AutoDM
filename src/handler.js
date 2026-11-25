@@ -294,3 +294,128 @@ export async function pollInbox(deps, cursor, maxAge = 2 * 60 * 1000) {
   return { cursor: cur, results, changed: fresh.length > 0 || cur !== cursor };
 }
 
+async function handleMessaging(event, ctx, results) {
+  const { store, config, now } = ctx;
+  const igsid = event.sender?.id;
+  if (!igsid || igsid === config.igUserId) return; // our own outgoing messages
+  if (event.message?.is_echo) return;
+
+  const payload = event.postback?.payload ?? event.message?.quick_reply?.payload ?? null;
+  if (payload?.startsWith(POSTBACK_PREFIX)) {
+    const id = payload.slice(POSTBACK_PREFIX.length);
+    const a = config.automations.find((x) => x.id === id && x.enabled);
+    if (!a) {
+      results.push({ igsid, outcome: 'skipped', reason: `Button for unknown/paused automation ${id}` });
+      return;
+    }
+    await store.logEvent({ automationId: a.id, igsid, kind: 'button', status: 'ok', detail: 'webhook', now: now() });
+    results.push({ igsid, outcome: await deliverLink(ctx, igsid, a), reason: a.id });
+    return;
+  }
+
+  const text = event.message?.text;
+  if (!text) return;
+
+  // A tapped button read from the inbox (no webhook) arrives as plain text: the button's title.
+  const tapped = await tappedButton(ctx, igsid, text);
+  if (tapped) {
+    // The same tap may also have come in as a webhook postback: handle it once.
+    if (event.polled && (await store.hasEventSince(igsid, 'button', 'webhook', (event.at ?? now()) - 10_000))) return;
+    await store.logEvent({ automationId: tapped.id, igsid, kind: 'button', status: 'ok', now: now() });
+    results.push({ igsid, outcome: await deliverLink(ctx, igsid, tapped), reason: tapped.id });
+    return;
+  }
+
+  const contact = await store.getContact(igsid);
+  if (contact?.pending && now() - (contact.pending_at ?? 0) < DAY) {
+    const outcome = await handleEmailReply(ctx, igsid, contact, text);
+    if (outcome) {
+      results.push({ igsid, outcome, reason: String(contact.pending).split('#')[0] });
+      return;
+    }
+  }
+
+  const a = pickDmAutomation(config.automations, text);
+  if (!a) {
+    await store.touchContact({ igsid, now: now() });
+    return;
+  }
+  await store.logEvent({ automationId: a.id, igsid, kind: 'dm_keyword', status: 'ok', now: now() });
+  await store.touchContact({ igsid, now: now() });
+  const outcome = a.step.type === 'email' ? await askEmail(ctx, igsid, a) : await deliverLink(ctx, igsid, a);
+  results.push({ igsid, outcome, reason: a.id });
+}
+
+// Handles one webhook payload. Returns one result per handled item for logging.
+export async function processWebhook(payload, deps) {
+  const { store, meta, config, now = () => Date.now(), random = Math.random } = deps;
+  const ctx = { store, meta, config, now };
+  const results = [];
+  if (payload?.object !== 'instagram') return results;
+
+  for (const entry of payload.entry ?? []) {
+    for (const event of entry.messaging ?? []) {
+      try {
+        await handleMessaging(event, ctx, results);
+      } catch (err) {
+        results.push({ igsid: event.sender?.id, outcome: 'failed', reason: describe(err) });
+      }
+    }
+
+    for (const change of entry.changes ?? []) {
+      if (change.field !== 'comments') continue;
+      const v = change.value ?? {};
+      const commentId = v.id;
+      const fromId = v.from?.id;
+      const mediaId = v.media?.id ?? null;
+      const text = v.text ?? '';
+      const log = (outcome, reason) => results.push({ commentId, outcome, reason });
+
+      if (!commentId) { log('skipped', 'No comment id'); continue; }
+      if (fromId && fromId === config.igUserId) { log('skipped', 'Own comment'); continue; }
+
+      const automation = await resolveAutomation(ctx, { mediaId, text });
+      if (!automation) { log('skipped', 'No matching automation'); continue; }
+
+      // entry.time is seconds in Meta payloads; fall back to now if absent.
+      const commentAt = entry.time ? entry.time * 1000 : now();
+      if (commentAt < automation.activeSince) { log('skipped', 'Comment is older than the automation'); continue; }
+      if (now() - commentAt > PRIVATE_REPLY_WINDOW - EXPIRY_MARGIN) { log('skipped', 'Comment too old for a private reply'); continue; }
+
+      const alreadySent = automation.oncePerUser && fromId ? await store.hasSentTo(automation.id, fromId) : false;
+      const claimed = await store.claimComment({
+        commentId,
+        automationId: automation.id,
+        mediaId,
+        fromId: fromId ?? null,
+        fromUsername: v.from?.username ?? null,
+        commentAt,
+        now: now(),
+      });
+      if (!claimed) { log('skipped', 'Already handled (duplicate webhook)'); continue; }
+      if (alreadySent) {
+        await store.update(commentId, { status: 'skipped', public_status: 'off', detail: 'Orang ini sudah pernah dikirimi (sekali per orang)', updated_at: now() });
+        log('skipped', 'Once per user');
+        continue;
+      }
+
+      // Public reply is best-effort: its failure must not block the DM.
+      if (automation.publicReply) {
+        const line = automation.replyLines[Math.floor(random() * automation.replyLines.length)];
+        try {
+          await meta.publicReply(commentId, line);
+          await store.update(commentId, { public_status: meta.dryRun ? 'dry_run' : 'sent' });
+        } catch (err) {
+          await store.update(commentId, { public_status: 'failed', detail: `Public reply: ${describe(err)}` });
+        }
+      } else {
+        await store.update(commentId, { public_status: 'off' });
+      }
+
+      const outcome = await sendPrivate(ctx, commentId, automation, fromId);
+      log(outcome, automation.id);
+    }
+  }
+  return results;
+}
+
