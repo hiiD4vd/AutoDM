@@ -38,3 +38,80 @@ export const msg = {
   }),
 };
 
+// apiHost: "graph.instagram.com" for Instagram-login tokens, "graph.facebook.com" for tokens from
+// Facebook Login for Business / Unified login. `npm run check-token` tells you which one your token uses.
+export function createMetaClient({ token, igUserId, apiHost = 'graph.instagram.com', apiVersion = 'v23.0', dryRun = false, outbox = [], fetchImpl = fetch }) {
+  const base = `https://${apiHost}/${apiVersion}`;
+
+  async function call(method, path, payload) {
+    const res = await fetchImpl(`${base}${path}`, {
+      method,
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: payload ? JSON.stringify(payload) : undefined,
+    });
+    const text = await res.text();
+    if (!res.ok) throw new MetaError(`Meta API ${res.status} on ${path.split('?')[0]}`, res.status, text);
+    return text ? JSON.parse(text) : {};
+  }
+
+  async function post(path, payload) {
+    if (dryRun) {
+      outbox.push({ path, payload });
+      return { dryRun: true };
+    }
+    return call('POST', path, payload);
+  }
+
+  const asMessage = (m) => (typeof m === 'string' ? msg.text(m) : m);
+
+  return {
+    outbox,
+    dryRun,
+    publicReply(commentId, message) {
+      return post(`/${encodeURIComponent(commentId)}/replies`, { message });
+    },
+    privateReply(commentId, message) {
+      return post(`/${encodeURIComponent(igUserId)}/messages`, { recipient: { comment_id: commentId }, message: asMessage(message) });
+    },
+    sendMessage(igsid, message) {
+      return post(`/${encodeURIComponent(igUserId)}/messages`, { recipient: { id: igsid }, message: asMessage(message) });
+    },
+    getUser(igsid) {
+      return call('GET', `/${encodeURIComponent(igsid)}?fields=username,is_user_follow_business`);
+    },
+    async listMedia(limit = 24) {
+      const r = await call(
+        'GET',
+        `/${encodeURIComponent(igUserId)}/media?fields=id,caption,media_type,media_url,thumbnail_url,permalink,timestamp,like_count,comments_count&limit=${limit}`,
+      );
+      return r.data ?? [];
+    },
+    getMedia(mediaId) {
+      return call('GET', `/${encodeURIComponent(mediaId)}?fields=id,timestamp,caption,media_url,thumbnail_url`);
+    },
+    // Incoming DMs from the most recently active conversations (newest conversations first).
+    // Used instead of messaging webhooks: a tapped button shows up here as a message with the button's title.
+    async listInbox(conversations = 25, perConversation = 5) {
+      const r = await call(
+        'GET',
+        `/${encodeURIComponent(igUserId)}/conversations?platform=instagram&limit=${conversations}&fields=messages.limit(${perConversation}){id,from,created_time,message}`,
+      );
+      const out = [];
+      for (const c of r.data ?? []) {
+        for (const m of c.messages?.data ?? []) {
+          if (!m.from?.id || m.from.id === igUserId) continue;
+          out.push({ mid: m.id, from: m.from.id, at: Date.parse(m.created_time), text: m.message ?? '' });
+        }
+      }
+      return out;
+    },
+    getProfile() {
+      return call('GET', `/${encodeURIComponent(igUserId)}?fields=username,followers_count,media_count,profile_picture_url`);
+    },
+    // Comments on one post, newest first (used by Rewind). Only top-level comments.
+    async listComments(mediaId, limit = 100) {
+      const r = await call('GET', `/${encodeURIComponent(mediaId)}/comments?fields=id,text,timestamp,from,username&limit=${limit}`);
+      return r.data ?? [];
+    },
+  };
+}
