@@ -1,0 +1,18 @@
+{
+  "name": "ig-dm-bot",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Comment-to-DM bot for Instagram on Cloudflare Workers (official Instagram API).",
+  "scripts": {
+    "test": "node --test \"test/*.test.js\"",
+    "simulate": "node scripts/simulate.js",
+    "check-token": "node scripts/check-token.js",
+    "dev": "wrangler dev",
+    "db:init": "wrangler d1 execute ig-dm-bot --remote --file=schema.sql",
+    "deploy": "wrangler deploy"
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  }
+}
