@@ -419,3 +419,72 @@ export async function processWebhook(payload, deps) {
   return results;
 }
 
+// Cron: retry queued private replies that are still inside the 7-day window.
+// Batch is small because a Workers free-plan invocation may make only 50 outbound requests.
+export async function retryQueued(deps, batch = 20) {
+  const { store, config, now = () => Date.now() } = deps;
+  const ctx = { ...deps, now };
+  const results = [];
+  for (const row of await store.listQueued(batch)) {
+    const automation = config.automations.find((a) => a.id === row.automation_id);
+    if (!automation) {
+      await store.update(row.comment_id, { status: 'failed', detail: 'Automation was removed', updated_at: now() });
+      results.push({ commentId: row.comment_id, outcome: 'failed' });
+      continue;
+    }
+    if (now() - row.comment_at > PRIVATE_REPLY_WINDOW - EXPIRY_MARGIN) {
+      await store.update(row.comment_id, { status: 'failed', detail: '7-day private reply window expired', updated_at: now() });
+      results.push({ commentId: row.comment_id, outcome: 'expired' });
+      continue;
+    }
+    const outcome = await sendPrivate(ctx, row.comment_id, automation, row.from_id);
+    results.push({ commentId: row.comment_id, outcome });
+    if (outcome === 'queued') break; // still limited; try again next run
+  }
+  return results;
+}
+
+// Rewind: queue matching comments from the last 7 days that arrived before the automation existed.
+// Nothing is sent here; the cron sends the queue (respecting the hourly limit). No public replies.
+export async function rewind(deps, automation, { maxPosts = 10, maxComments = 200 } = {}) {
+  const { store, meta, config, now = () => Date.now() } = deps;
+  let mediaIds = automation.mediaIds;
+  if (automation.postMode === 'any') mediaIds = (await meta.listMedia(maxPosts)).map((m) => m.id);
+  const summary = { posts: 0, checked: 0, queued: 0, skipped: 0 };
+  for (const mediaId of mediaIds.slice(0, maxPosts)) {
+    summary.posts++;
+    for (const c of await meta.listComments(mediaId)) {
+      if (summary.checked >= maxComments) return summary;
+      summary.checked++;
+      const commentAt = Date.parse(c.timestamp);
+      const fromId = c.from?.id ?? null;
+      const ok =
+        c.id &&
+        fromId !== config.igUserId &&
+        commentAt &&
+        now() - commentAt < PRIVATE_REPLY_WINDOW - EXPIRY_MARGIN &&
+        keywordOk(automation, c.text ?? '') &&
+        !(automation.oncePerUser && fromId && (await store.hasSentTo(automation.id, fromId)));
+      if (!ok) { summary.skipped++; continue; }
+      const claimed = await store.claimComment({
+        commentId: c.id, automationId: automation.id, mediaId, fromId,
+        fromUsername: c.from?.username ?? c.username ?? null, commentAt, now: now(),
+      });
+      if (!claimed) { summary.skipped++; continue; }
+      await store.update(c.id, { status: 'queued', public_status: 'off', detail: 'Rewind', updated_at: now() });
+      summary.queued++;
+    }
+  }
+  return summary;
+}
+
+// Cron, once a day: remember the follower count so the dashboard can show growth.
+export async function recordFollowersDaily({ store, meta, now = () => Date.now() }) {
+  const day = new Date(now()).toISOString().slice(0, 10);
+  if ((await store.getSetting('followers_day')) === day) return null;
+  const p = await meta.getProfile();
+  if (typeof p.followers_count !== 'number') return null;
+  await store.recordFollowers(day, p.followers_count);
+  await store.setSetting('followers_day', day);
+  return p.followers_count;
+}
