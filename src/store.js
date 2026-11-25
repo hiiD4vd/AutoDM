@@ -205,3 +205,73 @@ export function createD1Store(db) {
   };
 }
 
+export function createMemoryStore() {
+  const rows = new Map();
+  const contacts = new Map();
+  const events = [];
+  const automations = new Map();
+  const contact = (igsid, now) => contacts.get(igsid) ?? { igsid, username: null, follows: null, email: null, pending: null, pending_at: null, first_seen: now, last_seen: now };
+  return {
+    rows,
+    contacts,
+    events,
+    automations,
+    async claimComment(row) {
+      if (rows.has(row.commentId)) return false;
+      rows.set(row.commentId, {
+        comment_id: row.commentId,
+        automation_id: row.automationId,
+        media_id: row.mediaId,
+        from_id: row.fromId,
+        from_username: row.fromUsername,
+        comment_at: row.commentAt,
+        status: 'processing',
+        created_at: row.now,
+        updated_at: row.now,
+        sent_at: null,
+      });
+      return true;
+    },
+    async update(commentId, fields) {
+      Object.assign(rows.get(commentId), fields);
+    },
+    async countPrivateSince(ts) {
+      return [...rows.values()].filter((r) => r.sent_at != null && r.sent_at >= ts).length;
+    },
+    async listQueued(limit) {
+      return [...rows.values()]
+        .filter((r) => r.status === 'queued')
+        .sort((a, b) => a.created_at - b.created_at)
+        .slice(0, limit);
+    },
+    async hasSentTo(automationId, fromId) {
+      return [...rows.values()].some((r) => r.automation_id === automationId && r.from_id === fromId && ['sent', 'queued'].includes(r.status));
+    },
+    async touchContact({ igsid, username = null, follows = null, now }) {
+      const c = contact(igsid, now);
+      contacts.set(igsid, { ...c, username: username ?? c.username, follows: follows ?? c.follows, last_seen: now });
+    },
+    async getContact(igsid) {
+      return contacts.get(igsid) ?? null;
+    },
+    async setPending(igsid, automationId, now) {
+      contacts.set(igsid, { ...contact(igsid, now), pending: automationId, pending_at: automationId ? now : null });
+    },
+    async saveEmail(igsid, email, now) {
+      contacts.set(igsid, { ...contact(igsid, now), email, pending: null, pending_at: null, last_seen: now });
+    },
+    async lastCommentAutomation(igsid, since) {
+      const r = [...rows.values()].filter((x) => x.from_id === igsid && x.created_at >= since).sort((a, b) => b.created_at - a.created_at)[0];
+      return r?.automation_id ?? null;
+    },
+    async hasEventSince(igsid, kind, detail, since) {
+      return events.some((e) => e.igsid === igsid && e.kind === kind && e.detail === detail && e.created_at >= since);
+    },
+    async logEvent(e) {
+      events.push({ automation_id: e.automationId ?? null, igsid: e.igsid ?? null, kind: e.kind, status: e.status, detail: e.detail ?? null, created_at: e.now });
+    },
+    async saveAutomation(a) {
+      automations.set(a.id, a);
+    },
+  };
+}
