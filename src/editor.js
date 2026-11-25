@@ -113,3 +113,175 @@ function toggleOpt(name, value, checked, title, hint, inner = '', type = 'radio'
 <input class="sw" type="${type}" name="${name}" value="${value}" ${checked ? 'checked' : ''}></label>${inner ? `<div class="reveal">${inner}</div>` : ''}</div>`;
 }
 
+// a: automation-like object (may be partial for new ones). media: posts from Meta (may be empty).
+export function editorPage({ a, media, mediaError, isNew, error, live, liveAt, profile }) {
+  const selected = new Set(a.mediaIds ?? []);
+  const known = new Map(media.map((m) => [m.id, m]));
+  for (const p of a.posts ?? []) if (!known.has(p.id)) known.set(p.id, { id: p.id, thumbnail_url: p.thumb, caption: p.caption });
+  const posts = [...known.values()];
+  posts.sort((x, y) => Number(selected.has(y.id)) - Number(selected.has(x.id)));
+  const postMode = a.postMode ?? 'any';
+  const keywordMode = a.keywordMode ?? 'specific';
+  const stepType = a.step?.type ?? 'none';
+  const stepText = (t) => (stepType === t && a.step?.text) || STEP_DEFAULTS[t].text;
+  const stepLabel = (t) => (stepType === t && a.step?.buttonLabel) || STEP_DEFAULTS[t].label;
+
+  const grid = posts
+    .map((m, i) => {
+      const thumb = m.thumbnail_url || m.media_url || '';
+      const cap = (m.caption ?? '').slice(0, 80);
+      return `<label class="${i >= 6 && !selected.has(m.id) ? 'more' : ''}" title="${esc(m.caption ?? '')}">
+<input type="checkbox" name="mediaIds" value="${esc(m.id)}" ${selected.has(m.id) ? 'checked' : ''}>
+${thumb ? `<img src="${esc(thumb)}" alt="" loading="lazy">` : '<div class="ph"></div>'}<span>♥ ${m.like_count ?? '–'} · 💬 ${m.comments_count ?? '–'}</span>
+<input type="hidden" name="post_${esc(m.id)}" value="${esc(JSON.stringify({ thumb, caption: cap }))}"></label>`;
+    })
+    .join('');
+
+  const postsJson = JSON.stringify(posts.map((m) => ({ id: m.id, thumb: m.thumbnail_url || m.media_url || '', caption: (m.caption ?? '').slice(0, 160) }))).replace(/</g, '\\u003c');
+  const prof = JSON.stringify({ username: profile?.username ?? 'promptedsite', pic: profile?.profile_picture_url ?? '' }).replace(/</g, '\\u003c');
+  const status = a.status ?? 'draft';
+  const links = a.links?.length ? a.links : a.link ? [{ title: a.linkLabel, url: a.link }] : [];
+  const linkRow = (l, i) => `<div class="lrow" style="border:1px solid var(--line);border-radius:12px;padding:10px;margin-bottom:8px">
+<div class="row" style="justify-content:space-between"><b style="font-size:12px">Link ${i + 1}</b><button type="button" class="sm danger" data-rmlink>Hapus</button></div>
+<div class="fld"><label>Tulisan tombol (maks 20)</label><input type="text" name="linkTitle" maxlength="20" value="${esc(l.title ?? 'Buka link')}"></div>
+<div class="fld"><label>URL (https://)</label><input type="url" name="linkUrl" value="${esc(l.url ?? '')}" placeholder="https://promptedsite.com/..."></div></div>`;
+  const linkRows = links.map(linkRow).join('');
+  const linkTpl = JSON.stringify(linkRow({ title: 'Buka link', url: '' }, 0)).replace(/</g, '\\u003c');
+
+  const body = `<form method="post" action="/admin/automations/save" id="ed">
+<input type="hidden" name="id" value="${esc(a.id ?? '')}"><input type="hidden" name="activeSince" value="${esc(a.activeSince ?? '')}">
+<input type="hidden" name="status" value="${esc(status)}">
+<div class="ed-top"><a class="btn sm" href="/admin/automations">←</a>
+<input type="text" name="name" value="${esc(a.name ?? '')}" placeholder="Nama automasi" required aria-label="Nama automasi">
+${status === 'live' ? '<span class="pill p-ok">Live</span>' : status === 'paused' ? '<span class="pill p-warn">Dijeda</span>' : '<span class="pill p-mute">Draft</span>'}
+<button name="intent" value="draft" formnovalidate>${status === 'live' ? 'Jeda & simpan draft' : 'Simpan draft'}</button>
+<button name="intent" value="live" class="lime">▶ ${status === 'live' ? 'Simpan' : 'Mulai automasi'}</button></div>
+${error ? `<div class="err-box">${esc(error)}</div>` : ''}
+<div class="ed"><div class="stage"><span class="lbl">Preview automasi</span>
+<div class="phone"><div class="ph-status"><span>9:41</span><span>▮▮ ◔</span></div>
+<div class="ph-head" id="pv-head"></div><div class="ph-body" id="pv"></div><div class="ph-nav">⌂ ▶ ✈ ⌕ ◯</div></div>
+<div class="tabs" id="pv-tabs"><button type="button" data-t="post" class="on">Post</button><button type="button" data-t="comments">Komentar</button><button type="button" data-t="dm">DM</button></div></div>
+
+<div>
+<section class="step"><h3><i>1</i>Saat orang berkomentar di</h3>
+${toggleOpt('postMode', 'specific', postMode === 'specific', 'Postingan atau reel tertentu', 'Pilih satu atau beberapa',
+    mediaError
+      ? `<div class="err-box">Daftar postingan tidak bisa dimuat: ${esc(mediaError)}</div>`
+      : `<div class="pgrid" id="pgrid">${grid || '<span class="muted">Belum ada postingan.</span>'}</div>${posts.length > 6 ? '<p><button type="button" class="sm" id="more" style="width:100%">Tampilkan lebih banyak</button></p>' : ''}`)}
+<div class="or">ATAU</div>
+${toggleOpt('postMode', 'next', postMode === 'next', 'Postingan atau reel berikutnya', a.postMode === 'next' && a.mediaIds?.length ? 'Sudah terkunci ke postingan terbaru setelah automasi dibuat' : 'Otomatis memakai postingan pertama yang terbit setelah automasi dimulai')}
+<div class="or">ATAU</div>
+${toggleOpt('postMode', 'any', postMode === 'any', 'Postingan atau reel apa saja', 'Semua postingan, termasuk yang akan datang')}
+</section>
+
+<section class="step"><h3><i>2</i>Dan komentarnya berisi</h3>
+${toggleOpt('keywordMode', 'specific', keywordMode === 'specific', 'Kata kunci tertentu', 'Huruf besar/kecil tidak berpengaruh',
+    `<div class="fld"><input type="text" id="kw-in" placeholder="Ketik kata kunci lalu Enter"><input type="hidden" name="keywords" id="kw" value="${esc((a.keywords ?? []).join(', '))}"></div>
+<div class="chips" id="kw-chips"></div><div class="muted" style="font-size:11px;margin-top:10px">Saran:</div>
+<div class="chips">${SUGGESTED_KEYWORDS.map((k) => `<span class="chip" data-sug="${esc(k)}">${esc(k)}</span>`).join('')}</div>
+<div class="count"><span id="kw-n">0</span>/${MAX_KEYWORDS} kata kunci</div>`)}
+<div class="or">ATAU</div>
+${toggleOpt('keywordMode', 'any', keywordMode === 'any', 'Kata apa saja', 'Semua komentar memicu DM')}
+<div style="margin-top:14px">${toggleOpt('publicReply', '1', a.publicReply !== false, 'Balas komentarnya di postingan', 'Balasan publik sebelum DM, dipilih acak',
+    `<div class="fld"><label>Kalimat balasan (satu per baris, maks ${MAX_REPLY_LINES}, dipilih acak)</label><textarea name="replyLines" id="replyLines">${esc((a.replyLines ?? ['Sudah dikirim ke DM 📩', 'Cek DM ya ✨', 'Meluncur ke DM 🙌']).join('\n'))}</textarea></div>`, 'checkbox')}</div>
+</section>
+
+<section class="step"><h3><i>3</i>Opsional, mereka akan dapat</h3>
+${toggleOpt('stepType', 'opening', stepType === 'opening', 'DM pembuka', 'Pesan dengan tombol sebelum konten utama',
+    `<div class="fld"><label>Pesan</label><textarea name="stepText_opening" data-pv>${esc(stepText('opening'))}</textarea></div>
+<div class="fld"><label>Tulisan tombol (maks 20)</label><input type="text" name="stepLabel_opening" maxlength="20" value="${esc(stepLabel('opening'))}" data-pv></div>`)}
+<div class="or">ATAU</div>
+${toggleOpt('stepType', 'follow', stepType === 'follow', 'DM minta follow dulu', 'Link dikirim setelah mereka follow @promptedsite',
+    `<div class="fld"><label>Pesan</label><textarea name="stepText_follow" data-pv>${esc(stepText('follow'))}</textarea></div>
+<div class="fld"><label>Tulisan tombol setelah follow (maks 20)</label><input type="text" name="stepLabel_follow" maxlength="20" value="${esc(stepLabel('follow'))}" data-pv></div>
+<div class="fld"><label>Pesan kalau ternyata belum follow (kosongkan = pesan bawaan)</label><textarea name="stepRetry_follow">${esc((stepType === 'follow' && a.step?.retryText) || '')}</textarea></div>
+<div class="fld"><label>Link profil untuk tombol "Lihat profil"</label><input type="url" name="profileUrl_follow" value="${esc((stepType === 'follow' && a.step?.profileUrl) || 'https://instagram.com/promptedsite')}"></div>`)}
+<div class="or">ATAU</div>
+${toggleOpt('stepType', 'ask', stepType === 'ask', 'Ajak follow (tanpa syarat)', 'Ajakan follow dikirim bersama link dalam satu DM, plus tombol Follow',
+    `<div class="fld"><label>Ajakan follow (tampil di atas isi DM)</label><textarea name="stepText_ask" data-pv>${esc(stepText('ask'))}</textarea></div>
+<div class="fld"><label>Tulisan tombol follow (maks 20)</label><input type="text" name="stepLabel_ask" maxlength="20" value="${esc(stepLabel('ask'))}" data-pv></div>
+<div class="fld"><label>Link profil untuk tombol follow</label><input type="url" name="profileUrl_ask" value="${esc((stepType === 'ask' && a.step?.profileUrl) || 'https://instagram.com/promptedsite')}"></div>
+<p class="muted" style="font-size:12px;margin:8px 0 0">Tidak perlu tombol ditekan, jadi tetap jalan walau app Meta belum lolos App Review. Tombol follow hanya muncul kalau link kurang dari 3.</p>`)}
+<div class="or">ATAU</div>
+${toggleOpt('stepType', 'email', stepType === 'email', 'DM minta email', 'Kumpulkan email untuk mailing list',
+    `<div class="fld"><label>Pesan</label><textarea name="stepText_email" data-pv>${esc(stepText('email'))}</textarea></div>
+<p class="muted" style="font-size:12px;margin:8px 0 0">Email yang dibalas tersimpan di menu Kontak. Kalau balasannya bukan email, bot minta sekali lagi lalu berhenti.</p>`)}
+</section>
+
+<section class="step"><h3><i>4</i>Dan mereka dapat DM berisi</h3>
+<div class="fld"><select id="tpl"><option value="">📄 Gunakan template…</option>${DM_TEMPLATES.map(([n, t]) => `<option value="${esc(t)}">${esc(n)}</option>`).join('')}</select></div>
+<div class="fld"><textarea name="dmText" id="dmText" maxlength="${MAX_DM}" placeholder="Tulis pesan di sini…">${esc(a.dmText ?? '')}</textarea>
+<div class="count"><span id="dm-n">0</span>/${MAX_DM} karakter</div></div>
+<div id="links">${linkRows}</div>
+<button type="button" id="addLink" style="width:100%">+ Tambah link</button>
+<p class="muted" style="font-size:12px;margin:6px 0 0">Link dikirim sebagai tombol di bawah pesan (maks ${MAX_LINKS}). Klik tiap link dihitung.</p>
+<details class="adv" style="margin-top:14px"><summary>Pengaturan lanjutan</summary>
+${toggleOpt('oncePerUser', '1', a.oncePerUser, 'Kirim hanya sekali per orang', 'Orang yang komen berkali-kali tetap dapat satu DM', '', 'checkbox')}
+<div style="height:8px"></div>
+${toggleOpt('dmTrigger', '1', a.dmTrigger, 'Juga aktif lewat DM', 'Orang yang mengirim kata kunci lewat DM juga dapat alur ini', '', 'checkbox')}
+<div class="fld" style="margin-top:12px"><label>Bahasa balasan sistem</label><select name="lang"><option value="id" ${a.lang !== 'en' ? 'selected' : ''}>Bahasa Indonesia</option><option value="en" ${a.lang === 'en' ? 'selected' : ''}>English</option></select>
+<div class="muted" style="font-size:12px;margin-top:4px">Untuk balasan otomatis singkat seperti "itu bukan email" dan tombol "Lihat profil". Samakan dengan bahasa pesan DM Anda.</div></div>
+</details></section>
+${isNew ? '' : `<div class="row" style="justify-content:space-between"><button form="rewindForm" class="sm">⟲ Rewind: proses komentar 7 hari terakhir</button>
+<button form="delForm" class="sm danger">Hapus automasi</button></div>`}
+</div></div></form>
+${isNew ? '' : `<form id="rewindForm" method="post" action="/admin/automations/${esc(a.id)}/rewind" onsubmit="return confirm('Komentar 7 hari terakhir yang cocok akan masuk antrean dan dikirimi DM (tanpa balasan publik). Lanjut?')"></form>
+<form id="delForm" method="post" action="/admin/automations/${esc(a.id)}/delete" onsubmit="return confirm('Hapus automasi ini? Riwayatnya tetap tersimpan.')"></form>`}
+<script>
+(function(){
+var POSTS=${postsJson},P=${prof},MAXK=${MAX_KEYWORDS};
+var f=document.getElementById('ed'),pv=document.getElementById('pv'),tab='post';
+function q(s){return f.querySelector(s)}function v(n){var e=f.querySelector('[name="'+n+'"]:checked');return e?e.value:''}
+function t(n){var e=f.querySelector('[name="'+n+'"]');return e?e.value:''}
+function h(s){return String(s||'').replace(/[&<>"']/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]})}
+var av=P.pic?'<img class="avatar" src="'+h(P.pic)+'">':'<div class="avatar"></div>';
+var kw=t('keywords').split(',').map(function(s){return s.trim()}).filter(Boolean);
+function syncOpts(){f.querySelectorAll('[data-opt]').forEach(function(o){var i=o.querySelector('.sw');o.classList.toggle('on',i.checked)})}
+// Radios that can be switched off again (step 3 is optional).
+var last=v('stepType');
+f.querySelectorAll('[name=stepType]').forEach(function(r){r.addEventListener('click',function(){if(last===r.value){r.checked=false;last=''}else last=r.value;syncOpts();render()})});
+function drawKw(){var box=document.getElementById('kw-chips');if(!box)return;box.innerHTML=kw.map(function(k,i){return '<span class="chip k" data-i="'+i+'">'+h(k)+'<b>×</b></span>'}).join('');
+document.getElementById('kw').value=kw.join(', ');document.getElementById('kw-n').textContent=kw.length;render()}
+function addKw(s){s=s.trim().replace(/,/g,'');if(!s||kw.length>=MAXK||kw.some(function(k){return k.toLowerCase()===s.toLowerCase()}))return;kw.push(s);drawKw()}
+var kin=document.getElementById('kw-in');if(kin){kin.addEventListener('keydown',function(e){if(e.key==='Enter'||e.key===','){e.preventDefault();addKw(kin.value);kin.value=''}});
+kin.addEventListener('blur',function(){if(kin.value){addKw(kin.value);kin.value=''}})}
+document.addEventListener('click',function(e){var c=e.target.closest('.chip.k');if(c){kw.splice(+c.dataset.i,1);drawKw()}var s=e.target.closest('[data-sug]');if(s)addKw(s.dataset.sug)});
+var more=document.getElementById('more');if(more)more.onclick=function(){document.getElementById('pgrid').classList.add('all');more.remove()};
+var LINKTPL=${linkTpl};
+function renumber(){var rows=document.querySelectorAll('#links .lrow');rows.forEach(function(r,i){r.querySelector('b').textContent='Link '+(i+1)});document.getElementById('addLink').style.display=rows.length>=${MAX_LINKS}?'none':''}
+document.getElementById('addLink').onclick=function(){var d=document.createElement('div');d.innerHTML=LINKTPL;document.getElementById('links').appendChild(d.firstElementChild);renumber();render();var u=document.querySelectorAll('#links [name=linkUrl]');u[u.length-1].focus()};
+document.getElementById('links').addEventListener('click',function(e){if(e.target.closest('[data-rmlink]')){e.target.closest('.lrow').remove();renumber();render()}});renumber();
+document.getElementById('tpl').onchange=function(){if(this.value){document.getElementById('dmText').value=this.value;this.value='';render()}};
+document.querySelectorAll('#pv-tabs button').forEach(function(b){b.onclick=function(){tab=b.dataset.t;render()}});
+f.addEventListener('focusin',function(e){var n=e.target.name||e.target.id||'';if(/dmText|step|link|profile/.test(n))tab='dm';else if(/replyLines|kw/.test(n))tab='comments';else if(/mediaIds/.test(n))tab='post';render()});
+f.addEventListener('input',render);f.addEventListener('change',function(){syncOpts();render()});
+function selPosts(){return Array.prototype.map.call(f.querySelectorAll('[name=mediaIds]:checked'),function(i){return POSTS.find(function(p){return p.id===i.value})}).filter(Boolean)}
+function render(){
+document.querySelectorAll('#pv-tabs button').forEach(function(b){b.classList.toggle('on',b.dataset.t===tab)});
+document.getElementById('dm-n').textContent=t('dmText').length;
+var head=document.getElementById('pv-head'),o='';
+var word=v('keywordMode')==='specific'&&kw.length?kw[0]:'keren banget!';
+if(tab==='post'){head.innerHTML='‹ <span style="margin:auto">Postingan</span>';var m=v('postMode'),sp=selPosts();
+ if(m==='specific'&&sp.length)o='<div class="ph-post">'+(sp[0].thumb?'<img src="'+h(sp[0].thumb)+'">':'')+'<p>'+h(sp[0].caption)+'</p>'+(sp.length>1?'<p style="color:#aaa">+'+(sp.length-1)+' postingan lain</p>':'')+'</div>';
+ else if(m==='next')o='<div class="ph-empty">Postingan berikutnya yang Anda terbitkan akan memakai automasi ini.</div>';
+ else if(m==='any')o='<div class="ph-grid">'+POSTS.slice(0,9).map(function(p){return p.thumb?'<img src="'+h(p.thumb)+'">':'<div></div>'}).join('')+'</div><p style="color:#aaa;text-align:center">Semua postingan &amp; reel</p>';
+ else o='<div class="ph-empty">Anda belum memilih postingan atau reel</div>';}
+else if(tab==='comments'){head.innerHTML='<span style="margin:auto">Komentar</span>';
+ o='<div class="cm"><div class="avatar"></div><div><b>pengikut</b>'+h(word)+'<div style="color:#888;font-size:10px">baru saja · Balas</div></div></div>';
+ if(v('publicReply')){var l=t('replyLines').split('\\n').filter(Boolean);o+='<div class="cm reply">'+av+'<div><b>'+h(P.username)+'</b>'+h(l[0]||'')+'</div></div>'}
+ else o+='<p style="color:#888;margin-top:20px;text-align:center">Tanpa balasan publik</p>';}
+else{head.innerHTML=av+' '+h(P.username);var st=v('stepType');
+ var lk=Array.prototype.map.call(f.querySelectorAll('#links .lrow'),function(r){return {t:r.querySelector('[name=linkTitle]').value||'Buka link',u:r.querySelector('[name=linkUrl]').value}}).filter(function(x){return x.u});
+ o='<div class="tap">Pesan dari komentar kamu</div>';
+ if(st==='opening'||st==='follow'){o+='<div class="bub bot">'+h(t('stepText_'+st))+(st==='follow'&&t('profileUrl_follow')?'<span class="b">'+(t('lang')==='en'?'Visit profile':'Lihat profil')+'</span>':'')+'<span class="b">'+h(t('stepLabel_'+st)||'Kirim')+'</span></div><div class="tap">kamu menekan tombol</div>'}
+ if(st==='email'){o+='<div class="bub bot">'+h(t('stepText_email'))+'</div><div class="bub me">nama@gmail.com</div>'}
+ var ask=st==='ask'&&t('stepText_ask')?h(t('stepText_ask'))+'<br><br>':'';
+ var fb=st==='ask'&&t('profileUrl_ask')&&lk.length<3?'<span class="b">'+h(t('stepLabel_ask')||'Follow')+'</span>':'';
+ o+='<div class="bub bot">'+ask+(h(t('dmText'))||'<i style="color:#888">Tulis pesan DM…</i>')+lk.map(function(x){return '<span class="b">'+h(x.t)+'</span>'}).join('')+fb+'</div>';}
+pv.innerHTML=o}
+drawKw();syncOpts();render();
+})();
+</script>`;
+  return layout(isNew ? 'Automasi baru' : a.name, `<style>${EDITOR_CSS}</style>${body}`, { tab: '/automations', live, liveAt, profile });
+}
+
