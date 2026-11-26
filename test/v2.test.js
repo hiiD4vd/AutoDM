@@ -189,3 +189,105 @@ test('dashboard is off without ADMIN_PASSWORD', async () => {
   assert.equal(r.status, 503);
 });
 
+test('cross-site POST is rejected', async () => {
+  const e = env();
+  const cookie = await login(e);
+  const r = await worker.fetch(
+    new Request(`${ORIGIN}/admin/live`, { method: 'POST', headers: { Origin: 'https://evil.test', Cookie: cookie }, body: 'live=1' }),
+    e,
+    ctx(),
+  );
+  assert.equal(r.status, 403);
+});
+
+test('logged in: overview shows the seeded automation; live switch is stored', async () => {
+  const e = env();
+  const cookie = await login(e);
+  const home = await worker.fetch(new Request(`${ORIGIN}/admin`, { headers: { Cookie: cookie } }), e, ctx());
+  assert.equal(home.status, 200);
+  assert.match(await home.text(), /Mode uji/);
+  await worker.fetch(form('/admin/live', { live: '1' }, cookie), e, ctx());
+  const row = e.DB.raw.prepare(`SELECT value FROM settings WHERE key='live'`).get();
+  assert.equal(row.value, '1');
+});
+
+test('create automation from the form, then a comment uses it (live)', async () => {
+  const e = env({ IG_ACCESS_TOKEN: 't' });
+  const cookie = await login(e);
+  const r = await worker.fetch(
+    form('/admin/automations/save', {
+      name: 'Template gratis', enabled: '1', keywords: 'template, mau', commentTrigger: '1', mediaId: '',
+      publicReply: '1', replyLines: 'Cek DM ya', dmText: 'Ini templatenya', link: 'https://promptedsite.com/t', linkLabel: 'Buka',
+    }, cookie),
+    e,
+    ctx(),
+  );
+  assert.equal(r.status, 303);
+  const rows = e.DB.raw.prepare('SELECT data FROM automations').all().map((x) => JSON.parse(x.data));
+  const created = rows.find((a) => a.name === 'Template gratis');
+  assert.ok(created);
+  assert.deepEqual(created.keywords, ['template', 'mau']);
+
+  const bad = await worker.fetch(form('/admin/automations/save', { name: 'x', intent: 'live', dmText: '', link: 'http://no' }, cookie), e, ctx());
+  assert.equal(bad.status, 400);
+  assert.match(await bad.text(), /class="err-box"/);
+});
+
+test('/go/<id> logs a click and redirects to the real link', async () => {
+  const e = env();
+  const c = ctx();
+  await worker.fetch(new Request(`${ORIGIN}/admin/login`), e, ctx()); // seeds automations
+  const r = await worker.fetch(new Request(`${ORIGIN}/go/ebook?u=12345`), e, c);
+  assert.equal(r.status, 302);
+  assert.equal(r.headers.get('location'), 'https://promptedsite.com/ebook');
+  await Promise.all(c.pending);
+  const ev = e.DB.raw.prepare(`SELECT kind, igsid FROM events`).get();
+  assert.deepEqual({ ...ev }, { kind: 'click', igsid: '12345' });
+});
+
+test('signed messaging webhook (button tap) in dry run records a dry_run link event', async () => {
+  const e = env();
+  const c = ctx();
+  const res = await worker.fetch(await signedRequest(`${ORIGIN}/api/dms/webhook`, postback('go:ebook'), 'app-secret'), e, c);
+  assert.equal(res.status, 200);
+  await Promise.all(c.pending);
+  const kinds = e.DB.raw.prepare(`SELECT kind, status FROM events ORDER BY id`).all().map((x) => `${x.kind}:${x.status}`);
+  assert.deepEqual(kinds, ['button:ok', 'link:dry_run']);
+});
+
+test('D1 store stats aggregate comments and events per automation', async () => {
+  const store = createD1Store(createFakeD1());
+  await store.claimComment({ commentId: 'c', automationId: 'a', mediaId: null, fromId: 'u', fromUsername: null, commentAt: 1, now: 10 });
+  await store.update('c', { status: 'sent', sent_at: 10 });
+  await store.logEvent({ automationId: 'a', igsid: 'u', kind: 'click', status: 'ok', now: 10 });
+  const s = await store.statsByAutomation(0);
+  assert.equal(s.a.sent, 1);
+  assert.equal(s.a.click, 1);
+});
+
+test('ask step: follow request + DM text in one private reply, with link and Follow buttons', async () => {
+  const meta = fakeMeta();
+  const a = auto({ step: { type: 'ask', text: 'Tolong follow ya 🙏' } });
+  await processWebhook(commentPayload({ text: 'mau ebook dong' }), deps(meta, [a]));
+  const [kind, id, m] = meta.calls[1];
+  assert.equal(kind, 'private');
+  assert.equal(id, 'c1');
+  assert.equal(m.attachment.payload.text, 'Tolong follow ya 🙏\n\nIni ebooknya');
+  assert.deepEqual(m.attachment.payload.buttons.map((b) => [b.type, b.title, b.url]), [
+    ['web_url', a.links[0].title, 'https://bot.test/go/ebook?u=u1'],
+    ['web_url', 'Follow @promptedsite', 'https://instagram.com/promptedsite'],
+  ]);
+});
+
+test('ask step: Meta refuses buttons -> follow request + text + tracked link', async () => {
+  const meta = fakeMeta({ refuseTemplates: true });
+  await processWebhook(commentPayload({ text: 'mau ebook dong' }), deps(meta, [auto({ step: { type: 'ask', text: 'Tolong follow ya 🙏' } })]));
+  assert.deepEqual(meta.calls.at(-1), ['private', 'c1', 'Tolong follow ya 🙏\n\nIni ebooknya\nhttps://bot.test/go/ebook?u=u1']);
+});
+
+test('ask step: message over 640 characters is sent as text (button template limit)', async () => {
+  const meta = fakeMeta();
+  await processWebhook(commentPayload({ text: 'mau ebook dong' }), deps(meta, [auto({ step: { type: 'ask', text: 'x'.repeat(650) } })]));
+  assert.equal(typeof meta.calls[1][2], 'string');
+  assert.ok(meta.calls[1][2].endsWith('Ini ebooknya\nhttps://bot.test/go/ebook?u=u1'));
+});
