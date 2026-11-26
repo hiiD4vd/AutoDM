@@ -106,3 +106,140 @@ const TAG = { live: ['p-ok', 'Live'], paused: ['p-warn', 'Dijeda'], draft: ['p-m
 
 // ---------- pages ----------
 
+function loginPage({ error, googleClientId, passwordEnabled }) {
+  const google = googleClientId
+    ? `<script src="https://accounts.google.com/gsi/client" async></script>
+<div id="g_id_onload" data-client_id="${esc(googleClientId)}" data-callback="onGoogle" data-auto_prompt="false"></div>
+<div class="lg-g"><div class="g_id_signin" data-type="standard" data-shape="pill" data-theme="outline" data-size="large" data-text="continue_with" data-logo_alignment="center" data-locale="id" data-width="320"></div></div>
+<form id="gf" method="post" action="/admin/google"><input type="hidden" name="credential"></form>
+<script>function onGoogle(r){var f=document.getElementById('gf');f.credential.value=r.credential;f.submit()}</script>`
+    : '';
+  const pw = passwordEnabled
+    ? `${googleClientId ? '<div class="lg-or"><span>atau pakai password</span></div>' : ''}
+<form method="post" action="/admin/login" class="lg-pw"><input type="password" name="password" placeholder="Password" required autocomplete="current-password">
+<button class="lime">Masuk</button></form>`
+    : '';
+  const err = error
+    ? `<div class="lg-err" role="alert"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 8v5M12 16.5v.01"/></svg>
+<div><b>${esc(error)}</b>${/tidak diizinkan/.test(error) ? '<span>Pilih akun Google lain, atau minta pemilik dashboard menambahkan email ini.</span>' : ''}</div></div>`
+    : '';
+  return layout(
+    'Masuk',
+    `<style>
+.main{padding:0!important}.page{max-width:none!important;padding:0!important;margin:0!important}
+.lg{min-height:100vh;display:grid;place-items:center;padding:24px;position:relative;overflow:hidden}
+.lg:before{content:"";position:absolute;inset:-20% -10% auto;height:70vh;pointer-events:none;
+background:radial-gradient(40% 55% at 30% 30%,color-mix(in srgb,var(--lime) 34%,transparent),transparent 70%),radial-gradient(35% 50% at 72% 20%,color-mix(in srgb,var(--accent) 26%,transparent),transparent 70%);filter:blur(30px)}
+.lg-card{position:relative;width:100%;max-width:400px;background:var(--card);border:1px solid var(--line);border-radius:24px;padding:36px 32px 28px;text-align:center;
+box-shadow:0 1px 2px rgba(0,0,0,.04),0 24px 60px -20px rgba(0,0,0,.28)}
+.lg-mark{width:56px;height:56px;border-radius:17px;background:var(--lime);color:var(--lime-fg);display:grid;place-items:center;margin:0 auto 18px;box-shadow:0 8px 24px -8px color-mix(in srgb,var(--lime) 70%,transparent)}
+.lg-card h1{font-size:23px;letter-spacing:-.02em}
+.lg-sub{color:var(--muted);margin:8px 0 26px;font-size:14.5px;line-height:1.55}
+.lg-g{display:flex;justify-content:center;min-height:44px;color-scheme:light}
+.lg-err{display:flex;gap:10px;text-align:left;background:var(--bad-bg);color:var(--bad);border-radius:14px;padding:12px 14px;margin:0 0 20px;font-size:13.5px;line-height:1.45}
+.lg-err svg{flex:none;margin-top:1px}.lg-err b{display:block;font-weight:600;overflow-wrap:anywhere}.lg-err span{display:block;opacity:.85;margin-top:3px}
+.lg-or{display:flex;align-items:center;gap:12px;color:var(--muted);font-size:12.5px;margin:22px 0 14px}.lg-or:before,.lg-or:after{content:"";flex:1;height:1px;background:var(--line)}
+.lg-pw{display:grid;gap:10px}.lg-pw input{width:100%;padding:12px 14px;border-radius:12px;border:1px solid var(--line);background:var(--bg);color:var(--fg);font:inherit}
+.lg-pw button{width:100%;padding:12px;border-radius:12px}
+.lg-foot{margin-top:26px;padding-top:18px;border-top:1px solid var(--line);color:var(--muted);font-size:12.5px;display:flex;gap:8px;justify-content:center;align-items:center}
+.lg-by{position:relative;margin-top:18px;color:var(--muted);font-size:12.5px;text-align:center}.lg-by a{text-decoration:none;font-weight:600}
+</style>
+<div class="lg"><div><div class="lg-card">
+<div class="lg-mark"><svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 3 10.5 13.5"/><path d="M21 3l-6.5 18-4-7.5L3 9.5 21 3z"/></svg></div>
+<h1>PromptedSite DM</h1>
+<p class="lg-sub">Balas komentar Instagram otomatis lewat DM.<br>Masuk untuk mengatur automasi kamu.</p>
+${err}${google}${pw}
+<div class="lg-foot"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg>Hanya akun yang diizinkan yang bisa masuk</div>
+</div><div class="lg-by">Dashboard untuk <a href="https://instagram.com/promptedsite" target="_blank" rel="noopener">@promptedsite</a></div></div></div>`,
+    { bare: true },
+  );
+}
+
+async function home({ store, meta, live, liveAt, url }) {
+  const now = Date.now();
+  const [profile, media, automations, cur, prev, stats] = await Promise.all([
+    safe(() => meta.getProfile(), null),
+    safe(() => meta.listMedia(12), []),
+    store.listAutomations(),
+    store.totals(now - 7 * DAY, now),
+    store.totals(now - 14 * DAY, now - 7 * DAY),
+    store.statsByAutomation(0),
+  ]);
+  const prevFollowers = await store.followersOnOrBefore(new Date(now - 7 * DAY).toISOString().slice(0, 10));
+  const uncovered = media.filter((m) => !coveredBy(automations, m.id)).length;
+  const cards = media
+    .map((m) => {
+      const a = coveredBy(automations, m.id);
+      const thumb = m.thumbnail_url || m.media_url;
+      const video = m.media_type === 'VIDEO' || m.media_type === 'REELS';
+      return `<div class="ig"><div class="top">${profile?.profile_picture_url ? `<img class="avatar" src="${esc(profile.profile_picture_url)}" alt="">` : '<div class="avatar"></div>'}${esc(profile?.username ?? 'promptedsite')}</div>
+<div class="media">${thumb ? `<img src="${esc(thumb)}" alt="" loading="lazy">` : ''}${video ? '<div class="play">▶</div>' : ''}</div>
+<div class="meta"><span>♡ ${num(m.like_count)}</span><span>💬 ${num(m.comments_count)}</span></div>
+<div class="cap">${esc(m.caption ?? '')}</div><div class="when">${ago(Date.parse(m.timestamp), now)}</div>
+${a ? `<span class="tag ${TAG[a.status][0]}" title="${esc(a.name)}">${TAG[a.status][1]} · ${esc(a.name.slice(0, 22))}</span><a class="go" href="/admin/automations/${esc(a.id)}">Lihat automasi</a>` : `<span class="tag p-mute">Belum ada automasi</span><a class="go" href="/admin/automations/new?media=${esc(m.id)}">Buat automasi</a>`}</div>`;
+    })
+    .join('');
+  const active = automations.filter((a) => a.status === 'live');
+  const drafts = automations.filter((a) => a.status === 'draft').length;
+  const body = `<div class="head"><div><h1>Halo @${esc(profile?.username ?? 'promptedsite')}! 👋</h1><div class="sub">${live ? 'Bot sedang LIVE.' : 'Bot dalam mode uji: tidak ada yang dikirim sampai dinyalakan.'}</div></div></div>
+<section class="section"><div class="head"><div><h2>Aksi hari ini</h2><div class="sub">${media.length ? `${uncovered} postingan terbaru belum punya automasi.` : 'Postingan tidak bisa dimuat dari Instagram.'}</div></div>
+<a class="btn sm" href="/admin">↻ Muat ulang</a></div><div class="posts-row">${cards || '<div class="card empty">Belum ada postingan yang bisa ditampilkan.</div>'}</div></section>
+<section class="section"><div class="head"><div><h2>Ringkasan performa</h2><div class="sub">7 hari terakhir dibanding 7 hari sebelumnya</div></div></div>
+<div class="stats">
+<div class="card stat"><div class="k">DM terkirim</div><div class="ic">💬</div><div class="v">${num(cur.dms)}</div><small>⏳ Antre: ${num(cur.queued)}</small><div>${delta(cur.dms, prev.dms)}<small>vs 7 hari lalu</small></div></div>
+<div class="card stat"><div class="k">Klik link</div><div class="ic">↗</div><div class="v">${num(cur.clicks)}</div><div>${delta(cur.clicks, prev.clicks)}<small>vs 7 hari lalu</small></div></div>
+<div class="card stat"><div class="k">Leads (email)</div><div class="ic">👤</div><div class="v">${num(cur.leads)}</div><div>${delta(cur.leads, prev.leads)}<small>vs 7 hari lalu</small></div></div>
+<div class="card stat"><div class="k">Total follower</div><div class="ic">👥</div><div class="v">${profile?.followers_count != null ? num(profile.followers_count) : '–'}</div><div>${profile?.followers_count != null ? delta(profile.followers_count, prevFollowers) : ''}<small>${prevFollowers == null ? 'dicatat harian mulai hari ini' : 'vs 7 hari lalu'}</small></div></div>
+</div></section>
+<section class="section"><div class="head"><div><h2>Automasi aktif (${active.length})</h2><div class="sub">Berjalan 24/7 mengumpulkan kontak</div></div><a class="btn sm" href="/admin/automations">Lihat semua →</a></div>
+<div class="card tbl"><table>${TABLE_HEAD}${automationRows(active.slice(0, 6), stats) || `<tr><td colspan="6" class="empty">${drafts ? `Belum ada yang berjalan. ${drafts} automasi masih Draft. <a href="/admin/automations">Buka dan klik "Mulai automasi"</a>` : 'Belum ada automasi yang berjalan. <a href="/admin/automations/new">Buat sekarang</a>'}</td></tr>`}</table></div></section>`;
+  return layout('Home', body, { tab: '', live, liveAt, profile, flash: flashFrom(url) });
+}
+
+async function automationsPage({ store, live, liveAt, url, profile }) {
+  const [list, stats] = await Promise.all([store.listAutomations(), store.statsByAutomation(0)]);
+  const order = { live: 0, paused: 1, draft: 2 };
+  list.sort((x, y) => order[x.status] - order[y.status]);
+  return layout(
+    'Automasi',
+    `<div class="head"><div><h1>Automasi</h1><div class="sub">Kalau dua automasi cocok dengan komentar yang sama, yang dibuat lebih dulu yang dipakai.</div></div>
+<a class="btn lime" href="/admin/automations/new">${icon('plus', 16)} Automasi baru</a></div>
+<div class="card tbl"><table>${TABLE_HEAD}${automationRows(list, stats) || '<tr><td colspan="6" class="empty">Belum ada automasi. <a href="/admin/templates">Mulai dari template</a></td></tr>'}</table></div>`,
+    { tab: '/automations', live, liveAt, profile, flash: flashFrom(url) },
+  );
+}
+
+function templatesPage({ live, liveAt, profile }) {
+  const cards = Object.entries(TEMPLATES)
+    .map(([key, t]) => `<div class="card tpl"><h3>${esc(t.title)}</h3><p>${esc(t.desc)}</p><a class="btn lime" href="/admin/automations/new?template=${key}">Pakai template</a></div>`)
+    .join('');
+  const blank = `<div class="card tpl"><h3>Kosong</h3><p>Mulai dari formulir kosong tanpa isi bawaan.</p><a class="btn" href="/admin/automations/new?template=blank">Mulai kosong</a></div>`;
+  return layout('Template', `<div class="head"><div><h1>Template</h1><div class="sub">Titik awal yang sudah diisi. Semua bisa diubah sebelum dijalankan. Tombol "Automasi baru" otomatis memakai Template PromptedSite.</div></div></div><div class="tpls">${cards}${blank}</div>`, {
+    tab: '/templates',
+    live, liveAt,
+    profile,
+  });
+}
+
+async function contactsPage({ store, live, liveAt, profile }) {
+  const list = await store.listContacts(1000);
+  const now = Date.now();
+  const emails = list.filter((c) => c.email).length;
+  const rows = list
+    .map(
+      (c) => `<tr><td>${c.username ? '@' + esc(c.username) : `<span class="muted">${esc(c.igsid)}</span>`}</td><td>${c.email ? esc(c.email) : '<span class="muted">–</span>'}</td>
+<td>${c.follows === 1 ? '<span class="pill p-ok">follow</span>' : c.follows === 0 ? '<span class="pill p-mute">belum</span>' : '<span class="muted">–</span>'}</td>
+<td>${fmtDate(c.first_seen)}</td><td>${fmtDate(c.last_seen)}</td>
+<td>${now - c.last_seen < DAY ? '<span class="pill p-ok">bisa di-DM</span>' : '<span class="pill p-mute">lewat 24 jam</span>'}</td></tr>`,
+    )
+    .join('');
+  return layout(
+    'Kontak',
+    `<div class="head"><div><h1>Kontak</h1><div class="sub">${num(list.length)} kontak · ${num(emails)} email. Meta hanya mengizinkan DM dalam 24 jam setelah pesan/tombol terakhir dari orang itu.</div></div>
+<a class="btn" href="/admin/contacts.csv">⬇ Unduh CSV</a></div>
+<div class="card tbl scroll"><table><tr><th>Username</th><th>Email</th><th>Follow</th><th>Pertama</th><th>Terakhir</th><th>Jendela 24 jam</th></tr>
+${rows || '<tr><td colspan="6" class="empty">Belum ada kontak. Kontak muncul saat orang menekan tombol, membalas, atau mengirim DM.</td></tr>'}</table></div>`,
+    { tab: '/contacts', live, liveAt, profile },
+  );
+}
+
