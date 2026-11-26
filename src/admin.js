@@ -243,3 +243,103 @@ ${rows || '<tr><td colspan="6" class="empty">Belum ada kontak. Kontak muncul saa
   );
 }
 
+// Spreadsheet-safe CSV cell: quote when needed, neutralise formulas (=, +, -, @).
+export function csvCell(v) {
+  let s = String(v ?? '');
+  if (/^[=+\-@]/.test(s)) s = `'${s}`;
+  return /[",\n']/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+}
+
+async function contactsCsv(store) {
+  const list = await store.listContacts(100000);
+  const lines = [['igsid', 'username', 'email', 'follows', 'first_seen', 'last_seen'].join(',')];
+  for (const c of list) {
+    lines.push([c.igsid, c.username, c.email, c.follows, new Date(c.first_seen).toISOString(), new Date(c.last_seen).toISOString()].map(csvCell).join(','));
+  }
+  return new Response(lines.join('\n'), {
+    headers: { 'Content-Type': 'text/csv; charset=utf-8', 'Content-Disposition': 'attachment; filename="kontak-promptedsite.csv"', 'Cache-Control': 'no-store' },
+  });
+}
+
+async function analyticsPage({ store, live, liveAt, profile }) {
+  const [days, list, stats] = await Promise.all([store.daily(30), store.listAutomations(), store.statsByAutomation(0)]);
+  const max = (k) => Math.max(1, ...days.map((d) => d[k]));
+  const sum = (k) => days.reduce((n, d) => n + d[k], 0);
+  const bars = (k, cls = '') =>
+    `<div class="bars">${days.map((d) => `<div class="${cls}" style="height:${Math.round((d[k] / max(k)) * 100)}%" title="${d.day}: ${d[k]}"></div>`).join('')}</div>
+<div class="row muted" style="justify-content:space-between;font-size:11px"><span>${days[0].day}</span><span>${days.at(-1).day}</span></div>`;
+  const rows = list
+    .map((a) => {
+      const s = stats[a.id] ?? {};
+      return `<tr><td><a href="/admin/automations/${esc(a.id)}">${esc(a.name)}</a></td><td>${num(s.total ?? 0)}</td><td>${num(s.dms ?? 0)}</td><td>${num(s.button ?? 0)}</td>
+<td>${num(s.email ?? 0)}</td><td>${num(s.click ?? 0)}</td><td>${pct(s.click ?? 0, s.dms ?? 0)}</td><td>${num(s.failed ?? 0)}</td></tr>`;
+    })
+    .join('');
+  return layout(
+    'Analitik',
+    `<div class="head"><div><h1>Analitik</h1><div class="sub">30 hari terakhir</div></div></div>
+<div class="stats"><div class="card stat"><div class="k">DM terkirim</div><div class="v">${num(sum('dms'))}</div></div>
+<div class="card stat"><div class="k">Klik link</div><div class="v">${num(sum('clicks'))}</div></div>
+<div class="card stat"><div class="k">Leads</div><div class="v">${num(sum('leads'))}</div></div>
+<div class="card stat"><div class="k">CTR</div><div class="v">${pct(sum('clicks'), sum('dms'))}</div></div></div>
+<div class="card section"><div class="row" style="justify-content:space-between"><h3>DM per hari</h3><div class="legend"><span><i style="background:var(--lime)"></i>DM</span></div></div>${bars('dms')}</div>
+<div class="card section"><div class="row" style="justify-content:space-between"><h3>Klik link per hari</h3><div class="legend"><span><i style="background:var(--accent)"></i>Klik</span></div></div>${bars('clicks', 'c')}</div>
+<div class="card tbl scroll section"><table><tr><th>Automasi</th><th>Komentar</th><th>DM</th><th>Tombol</th><th>Email</th><th>Klik</th><th>CTR</th><th>Gagal</th></tr>
+${rows || '<tr><td colspan="8" class="empty">Belum ada data.</td></tr>'}</table></div>`,
+    { tab: '/analytics', live, liveAt, profile },
+  );
+}
+
+const KIND = { dm_keyword: 'Kata kunci via DM', button: 'Tombol ditekan', follow_gate: 'Diminta follow', email_ask: 'Diminta email', email: 'Email diterima', link: 'Link dikirim', click: 'Link diklik' };
+
+async function activityPage({ store, live, liveAt, profile }) {
+  const [comments, events] = await Promise.all([store.recentComments(100), store.recentEvents(100)]);
+  const cRows = comments
+    .map(
+      (c) => `<tr><td>${fmtDate(c.created_at)}</td><td>${c.from_username ? '@' + esc(c.from_username) : esc(c.from_id ?? '–')}</td>
+<td>${esc(c.automation_id)}</td><td>${statusPill(c.public_status)}</td><td>${statusPill(c.status)}</td><td class="muted">${esc(c.detail ?? '')}</td></tr>`,
+    )
+    .join('');
+  const eRows = events
+    .map(
+      (e) => `<tr><td>${fmtDate(e.created_at)}</td><td>${e.username ? '@' + esc(e.username) : esc(e.igsid ?? '–')}</td>
+<td>${esc(e.automation_id ?? '–')}</td><td>${esc(KIND[e.kind] ?? e.kind)}</td><td>${statusPill(e.status)}</td><td class="muted">${esc(e.detail ?? '')}</td></tr>`,
+    )
+    .join('');
+  return layout(
+    'Log aktivitas',
+    `<div class="head"><div><h1>Log aktivitas</h1><div class="sub">Untuk mengecek kenapa sesuatu terkirim atau gagal.</div></div></div>
+<div class="card tbl scroll"><div style="padding:14px 16px"><h3>Komentar (100 terakhir)</h3></div><table><tr><th>Waktu</th><th>Dari</th><th>Automasi</th><th>Balasan publik</th><th>DM</th><th>Keterangan</th></tr>
+${cRows || '<tr><td colspan="6" class="empty">Belum ada komentar.</td></tr>'}</table></div>
+<div class="card tbl scroll section"><div style="padding:14px 16px"><h3>DM, tombol, email &amp; klik (100 terakhir)</h3></div><table><tr><th>Waktu</th><th>Siapa</th><th>Automasi</th><th>Kejadian</th><th>Status</th><th>Keterangan</th></tr>
+${eRows || '<tr><td colspan="6" class="empty">Belum ada.</td></tr>'}</table></div>`,
+    { tab: '/activity', live, liveAt, profile },
+  );
+}
+
+async function openEditor({ meta, live, liveAt, profile }, a, { isNew = false, error = null, status } = {}) {
+  let media = [];
+  let mediaError = null;
+  try {
+    media = await meta.listMedia(30);
+  } catch (err) {
+    mediaError = err.message;
+  }
+  const res = editorPage({ a, media, mediaError, isNew, error, live, liveAt, profile });
+  return status ? new Response(await res.text(), { status, headers: res.headers }) : res;
+}
+
+function newAutomation({ meta, live, liveAt, url, profile }) {
+  // "Automasi baru" starts from the house template; ?template=blank gives an empty form.
+  const t = TEMPLATES[url.searchParams.get('template') ?? 'promptedsite'];
+  const a = { status: 'draft', postMode: 'any', keywordMode: 'specific', keywords: [], publicReply: true, ...(t ? structuredClone(t.a) : {}) };
+  const mediaParam = url.searchParams.get('media');
+  if (mediaParam) {
+    a.postMode = 'specific';
+    a.mediaIds = [mediaParam];
+  }
+  return openEditor({ meta, live, liveAt, profile }, a, { isNew: true });
+}
+
+// ---------- router ----------
+
