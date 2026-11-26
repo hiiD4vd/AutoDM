@@ -95,3 +95,97 @@ test('button tap sends the link as a link button and logs events', async () => {
   assert.ok(store.contacts.has('u1'));
 });
 
+test('follow-gate: not following -> asked to follow, following -> link', async () => {
+  const a = auto({ button: { enabled: true }, followGate: { enabled: true, label: 'Sudah follow' } });
+  const m1 = fakeMeta({ follows: false });
+  const r1 = await processWebhook(postback('go:ebook'), deps(m1, [a]));
+  assert.equal(r1[0].outcome, 'follow_gate');
+  const fb = m1.calls[0][2].attachment.payload.buttons;
+  assert.equal(fb[0].type, 'web_url');
+  assert.equal(fb[1].payload, 'go:ebook');
+  const m2 = fakeMeta({ follows: true });
+  const r2 = await processWebhook(postback('go:ebook'), deps(m2, [a]));
+  assert.equal(r2[0].outcome, 'link');
+});
+
+test('follow check failing does not block the link', async () => {
+  const a = auto({ button: { enabled: true }, followGate: { enabled: true } });
+  const r = await processWebhook(postback('go:ebook'), deps(fakeMeta({ failUser: true }), [a]));
+  assert.equal(r[0].outcome, 'link');
+});
+
+test('DM keyword triggers only when dmTrigger is on; echoes and own messages are ignored', async () => {
+  const meta = fakeMeta();
+  assert.deepEqual(await processWebhook(dm('ebook pls'), deps(meta, [auto()])), []);
+  const on = [auto({ dmTrigger: true })];
+  assert.equal((await processWebhook(dm('ebook pls'), deps(meta, on)))[0].outcome, 'link');
+  assert.deepEqual(await processWebhook(dm('ebook', 'u1', { is_echo: true }), deps(meta, on)), []);
+  assert.deepEqual(await processWebhook(dm('ebook', 'me'), deps(meta, on)), []);
+});
+
+test('DM trigger with no keywords is rejected, and never matches every DM', async () => {
+  assert.throws(() => auto({ keywords: [], dmTrigger: true }), /pemicu DM/);
+  const loose = { ...auto({ dmTrigger: true }), keywordMode: 'any', keywords: [] };
+  assert.deepEqual(await processWebhook(dm('halo'), deps(fakeMeta(), [loose])), []);
+});
+
+test('disabled automation button tap is skipped', async () => {
+  const r = await processWebhook(postback('go:ebook'), deps(fakeMeta(), [auto({ enabled: false })]));
+  assert.equal(r[0].outcome, 'skipped');
+});
+
+test('old v2 shapes are upgraded to step types', () => {
+  assert.equal(auto({ followGate: { enabled: true } }).step.type, 'follow');
+  assert.equal(auto({ button: { enabled: true } }).step.type, 'opening');
+  assert.equal(auto().step.type, 'none');
+  assert.equal(auto({ enabled: false }).status, 'paused');
+});
+
+// ---------- worker: dashboard + click tracking ----------
+
+const ORIGIN = 'https://bot.example.workers.dev';
+function env(extra = {}) {
+  return {
+    DB: createFakeD1(),
+    DMS_DRY_RUN: '1',
+    IG_USER_ID: 'me',
+    IG_APP_SECRET: 'app-secret',
+    ADMIN_PASSWORD: 'correct horse',
+    IG_ACCESS_TOKEN: 'x',
+    AUTOMATIONS: JSON.stringify([base]),
+    ...extra,
+  };
+}
+const ctx = () => {
+  const pending = [];
+  return { pending, waitUntil: (p) => pending.push(p) };
+};
+const form = (path, data, cookie) =>
+  new Request(`${ORIGIN}${path}`, {
+    method: 'POST',
+    headers: { Origin: ORIGIN, 'Content-Type': 'application/x-www-form-urlencoded', ...(cookie ? { Cookie: cookie } : {}) },
+    body: new URLSearchParams(data).toString(),
+  });
+
+async function login(e) {
+  const r = await worker.fetch(form('/admin/login', { password: 'correct horse' }), e, ctx());
+  assert.equal(r.status, 303);
+  return r.headers.get('set-cookie').split(';')[0];
+}
+
+test('dashboard requires login; wrong password is refused', async () => {
+  const e = env();
+  const r = await worker.fetch(new Request(`${ORIGIN}/admin`), e, ctx());
+  assert.equal(r.status, 303);
+  assert.equal(r.headers.get('location'), '/admin/login');
+  const bad = await worker.fetch(form('/admin/login', { password: 'nope' }), e, ctx());
+  assert.equal(bad.status, 401);
+  const forged = await worker.fetch(new Request(`${ORIGIN}/admin`, { headers: { Cookie: 'igbot_admin=99999999999999.abc' } }), e, ctx());
+  assert.equal(forged.status, 303);
+});
+
+test('dashboard is off without ADMIN_PASSWORD', async () => {
+  const r = await worker.fetch(new Request(`${ORIGIN}/admin`), env({ ADMIN_PASSWORD: '' }), ctx());
+  assert.equal(r.status, 503);
+});
+
