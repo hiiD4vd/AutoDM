@@ -343,3 +343,135 @@ function newAutomation({ meta, live, liveAt, url, profile }) {
 
 // ---------- router ----------
 
+// deps: { store, meta, live, fetchImpl? } (meta is a non-dry-run client: the dashboard only reads from Meta)
+export async function handleAdmin(request, env, deps) {
+  const url = new URL(request.url);
+  const path = url.pathname.replace(/\/+$/, '') || '/admin';
+  const password = env.ADMIN_PASSWORD || '';
+  const googleClientId = env.GOOGLE_CLIENT_ID || '';
+  // Allowed Google accounts: the ADMIN_EMAILS secret plus the "admin_emails" setting (added without redeploying).
+  const extraAdmins = await Promise.resolve(deps.store?.getSetting?.('admin_emails')).catch(() => null);
+  const allowed = parseAllowlist(`${env.ADMIN_EMAILS ?? ''} ${extraAdmins ?? ''}`);
+  const googleOn = Boolean(googleClientId && allowed.size);
+  // Sessions are signed with a server secret (not the password), so either login method works.
+  const sessionKey = env.SESSION_SECRET || env.IG_APP_SECRET || password;
+
+  if ((!password && !googleOn) || !sessionKey) {
+    return new Response('Dashboard belum aktif: set GOOGLE_CLIENT_ID + ADMIN_EMAILS, atau secret ADMIN_PASSWORD.', { status: 503 });
+  }
+  if (request.method === 'POST' && !sameOrigin(request)) return new Response('Forbidden', { status: 403 });
+  const loginOpts = { googleClientId: googleOn ? googleClientId : '', passwordEnabled: Boolean(password) };
+  const loginError = async (error) =>
+    new Response(await loginPage({ ...loginOpts, error }).text(), { status: 401, headers: { 'Content-Type': 'text/html; charset=utf-8' } });
+
+  if (path === '/admin/google' && request.method === 'POST') {
+    if (!googleOn) return loginError('Login Google belum diaktifkan.');
+    const f = await request.formData();
+    try {
+      await verifyGoogleIdToken(f.get('credential'), { clientId: googleClientId, allowed, fetchImpl: deps.fetchImpl ?? fetch });
+    } catch (err) {
+      return loginError(err.message);
+    }
+    return redirect('/admin', await makeSessionCookie(sessionKey));
+  }
+  if (path === '/admin/login') {
+    if (request.method === 'POST') {
+      const f = await request.formData();
+      if (password && (await passwordMatches(password, f.get('password')))) return redirect('/admin', await makeSessionCookie(sessionKey));
+      return loginError('Password salah.');
+    }
+    return loginPage(loginOpts);
+  }
+  if (!(await isLoggedIn(request, sessionKey))) return redirect('/admin/login');
+  if (path === '/admin/logout' && request.method === 'POST') return redirect('/admin/login', clearSessionCookie());
+
+  const { store, meta, live, liveAt } = deps;
+  const get = request.method === 'GET';
+  const post = request.method === 'POST';
+  // Profile (avatar, follower count) for the sidebar; optional.
+  const profile = () => safe(() => meta.getProfile(), null);
+
+  if (path === '/admin' && get) return home({ store, meta, live, liveAt, url });
+  if (path === '/admin/live' && post) {
+    const f = await request.formData();
+    const on = f.get('live') === '1';
+    await store.setSetting('live', on ? '1' : '0');
+    if (on) await store.setSetting('live_at', ''); // switched on by hand: the schedule is no longer needed
+    const ref = request.headers.get('referer');
+    const back = ref?.startsWith(url.origin) ? new URL(ref).pathname : '/admin';
+    return redirect(`${back}?msg=${on ? 'live_on' : 'live_off'}`);
+  }
+  if (path === '/admin/live-schedule' && post) {
+    const f = await request.formData();
+    const ref = request.headers.get('referer');
+    const back = ref?.startsWith(url.origin) ? new URL(ref).pathname : '/admin';
+    if (f.get('cancel') === '1') {
+      await store.setSetting('live_at', '');
+      return redirect(`${back}?msg=sched_off`);
+    }
+    const at = parseWib(String(f.get('at') ?? ''));
+    if (!at || at <= Date.now()) return redirect(`${back}?msg=sched_bad`);
+    await store.setSetting('live_at', String(at));
+    return redirect(`${back}?msg=sched_on`);
+  }
+  if (path === '/admin/automations' && get) return automationsPage({ store, live, liveAt, url, profile: await profile() });
+  if (path === '/admin/automations/new' && get) return newAutomation({ meta, live, liveAt, url, profile: await profile() });
+  if (path === '/admin/templates' && get) return templatesPage({ live, liveAt, profile: await profile() });
+  if (path === '/admin/contacts' && get) return contactsPage({ store, live, liveAt, profile: await profile() });
+  if (path === '/admin/contacts.csv' && get) return contactsCsv(store);
+  if (path === '/admin/analytics' && get) return analyticsPage({ store, live, liveAt, profile: await profile() });
+  if (path === '/admin/activity' && get) return activityPage({ store, live, liveAt, profile: await profile() });
+
+  if (path === '/admin/automations/save' && post) {
+    const f = await request.formData();
+    const raw = automationFromForm(f);
+    const isNew = !f.get('id');
+    const existing = isNew ? null : await store.getAutomation(raw.id);
+    // Keep a "next post" automation locked to the post it already picked.
+    if (raw.postMode === 'next' && existing?.postMode === 'next') raw.mediaIds = existing.mediaIds;
+    try {
+      const a = normalizeAutomation(raw, 'Automasi');
+      await store.saveAutomation(a, Date.now());
+      const msg = a.status === 'live' ? (existing?.status === 'live' ? 'saved' : 'started') : 'draft';
+      return redirect(`/admin/automations?msg=${msg}`);
+    } catch (err) {
+      const shown = { ...raw, id: isNew ? '' : raw.id, status: existing?.status ?? 'draft' };
+      return openEditor({ meta, live, liveAt, profile: await profile() }, shown, { isNew, error: err.message.replace(/^Automasi: /, ''), status: 400 });
+    }
+  }
+
+  const m = path.match(/^\/admin\/automations\/([^/]+)(?:\/(toggle|delete|duplicate|rewind))?$/);
+  if (m) {
+    const id = decodeURIComponent(m[1]);
+    const a = await store.getAutomation(id);
+    if (!a) return layout('Tidak ditemukan', '<div class="card empty">Automasi tidak ditemukan. <a href="/admin/automations">Kembali</a></div>', { live, liveAt });
+    if (!m[2] && get) return openEditor({ meta, live, liveAt, profile: await profile() }, a);
+    if (m[2] === 'toggle' && post) {
+      if (a.status === 'draft') return redirect(`/admin/automations/${encodeURIComponent(id)}`);
+      const status = a.status === 'live' ? 'paused' : 'live';
+      await store.saveAutomation({ ...a, status, enabled: status === 'live' }, Date.now());
+      return redirect(`/admin/automations?msg=${status === 'live' ? 'resumed' : 'paused'}`);
+    }
+    if (m[2] === 'duplicate' && post) {
+      const copy = { ...a, id: `${a.id.slice(0, 30)}-${Math.random().toString(36).slice(2, 6)}`, name: `${a.name} (salinan)`, status: 'draft', enabled: false, activeSince: Date.now() };
+      if (copy.postMode === 'next') copy.mediaIds = [];
+      await store.saveAutomation(copy, Date.now());
+      return redirect('/admin/automations?msg=duplicated');
+    }
+    if (m[2] === 'rewind' && post) {
+      if (a.status !== 'live') return redirect(`/admin/automations?rewind=${encodeURIComponent('jalankan automasi dulu (Live) sebelum Rewind.')}`);
+      try {
+        const r = await rewind({ store, meta, config: { igUserId: env.IG_USER_ID } }, a);
+        const text = `${r.queued} komentar masuk antrean dari ${r.posts} postingan (${r.checked} dicek). DM dikirim bertahap tiap 5 menit${live ? '' : ', tapi bot sedang mode uji jadi tidak ada yang benar-benar dikirim'}.`;
+        return redirect(`/admin/automations?rewind=${encodeURIComponent(text)}`);
+      } catch (err) {
+        return redirect(`/admin/automations?rewind=${encodeURIComponent(`gagal: ${err.message}`)}`);
+      }
+    }
+    if (m[2] === 'delete' && post) {
+      await store.deleteAutomation(id);
+      return redirect('/admin/automations?msg=deleted');
+    }
+  }
+  return new Response('Not found', { status: 404 });
+}
